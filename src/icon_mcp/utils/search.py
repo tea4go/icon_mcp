@@ -15,6 +15,8 @@ from ..lang import t
 from ..models import SearchResult
 from .cache import CacheManager
 
+_ICONFONT_HOME = "https://www.iconfont.cn/"
+
 
 def _generate_search_id() -> str:
     """Generate a unique search ID."""
@@ -34,6 +36,8 @@ class IconSearcher:
         if self._client is None or self._client.is_closed:
             self._client = httpx.AsyncClient(
                 timeout=httpx.Timeout(self.config.search_timeout_s),
+                # iconfont.cn 是国内站点，直连即可，避免受系统代理环境影响
+                trust_env=False,
                 headers={
                     "User-Agent": (
                         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -48,6 +52,15 @@ class IconSearcher:
                 },
             )
         return self._client
+
+    async def _ensure_ctoken(self, client: httpx.AsyncClient) -> str:
+        """iconfont.cn 搜索接口要求携带首页下发的 ctoken cookie，缺失会返回 403。"""
+        token = client.cookies.get("ctoken")
+        if not token:
+            resp = await client.get(_ICONFONT_HOME)
+            resp.raise_for_status()
+            token = client.cookies.get("ctoken") or "null"
+        return token
 
     async def search_icons(
         self,
@@ -86,11 +99,18 @@ class IconSearcher:
             "fromCollection": str(from_collection),
             "fills": fills,
             "t": str(int(time.time() * 1000)),
-            "ctoken": "null",
+            "ctoken": await self._ensure_ctoken(client),
         }
 
         try:
             response = await client.post(self.config.iconfont_api_base, data=form_data)
+            if response.status_code == 403:
+                # cookie 可能已失效，清掉后重新取 ctoken 再试一次
+                client.cookies.clear()
+                form_data["ctoken"] = await self._ensure_ctoken(client)
+                response = await client.post(
+                    self.config.iconfont_api_base, data=form_data
+                )
             response.raise_for_status()
             data = response.json()
         except httpx.TimeoutException:
